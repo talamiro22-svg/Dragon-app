@@ -85,13 +85,25 @@ jobs:
           [ -s "$APK" ] || { echo "::error::no APK was produced"; exit 1; }
           BT="$(ls -1d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n 1)"
           echo "build-tools: $BT"
-          "$BT/apksigner" verify --print-certs "$APK" > "$RUNNER_TEMP/certs.txt"
-          GOT="$(sed -n 's/^Signer #1 certificate SHA-256 digest: *//p' "$RUNNER_TEMP/certs.txt" | head -n 1 | tr -d ' \r' | tr 'A-F' 'a-f')"
-          echo "signing certificate sha256: $GOT"
-          if [ "$GOT" != "$EXPECTED_CERT" ]; then
-            echo "::error::the signing certificate is NOT the one of the published versions: refusing to publish"
+          # 1) apksigner: بيتأكد إنو التوقيع سليم وبيطبع شهادة المُوقّع
+          if ! "$BT/apksigner" verify --print-certs "$APK" > "$RUNNER_TEMP/certs.txt" 2>&1; then
+            echo "::error::apksigner says the signature is not valid"
+            grep -i -E 'digest|error|warning|DOES NOT' "$RUNNER_TEMP/certs.txt" | head -n 10 || true
             exit 1
           fi
+          echo "--- apksigner digest lines (certificate digests are public data)"
+          grep -i 'digest' "$RUNNER_TEMP/certs.txt" | head -n 12 || true
+          A="$(grep -i 'certificate SHA-256 digest' "$RUNNER_TEMP/certs.txt" | grep -oE '[0-9a-fA-F]{64}' | tr 'A-F' 'a-f' | sort -u || true)"
+          # 2) فحص مستقل: بنقرا الشهادة مباشرة من كتلة التوقيع جوّا الـAPK
+          B="$(python3 -I .github/scripts/apkcert.py "$APK" | awk '{print $2}' | sort -u || true)"
+          ALL="$(printf '%s\n%s\n' "$A" "$B" | grep -E '^[0-9a-f]{64}$' | sort -u || true)"
+          echo "certificate fingerprints seen: $(printf '%s' "$ALL" | tr '\n' ' ')"
+          N="$(printf '%s\n' "$ALL" | grep -c . || true)"
+          if [ "$N" != "1" ] || [ "$ALL" != "$EXPECTED_CERT" ]; then
+            echo "::error::the signing certificate is NOT the one of the published versions (or could not be read): refusing to publish"
+            exit 1
+          fi
+          echo "signing certificate matches the published versions"
           PL="$("$BT/aapt2" dump badging "$APK" | sed -n '/^package:/{p;q}')"
           PKG="$(printf '%s' "$PL" | sed -n "s/.* name='\([^']*\)'.*/\1/p")"
           VC="$(printf '%s' "$PL" | sed -n "s/.* versionCode='\([0-9]*\)'.*/\1/p")"
@@ -195,5 +207,13 @@ jobs:
               tail -n 60 "$L" | cut -c1-400
             fi
           } > "$N"
-          gh release delete build-failed --cleanup-tag --yes > /dev/null 2>&1
-          gh release create build-failed --prerelease --title "build-failed" --notes-file "$N"
+          APK=src/app/build/outputs/apk/debug/app-debug.apk
+          if [ -s "$APK" ]; then
+            cp "$APK" "$RUNNER_TEMP/candidate.apk"
+            echo "candidate APK attached (it was built but not published)" >> "$N"
+            gh release delete build-failed --cleanup-tag --yes > /dev/null 2>&1
+            gh release create build-failed --prerelease --title "build-failed" --notes-file "$N" "$RUNNER_TEMP/candidate.apk"
+          else
+            gh release delete build-failed --cleanup-tag --yes > /dev/null 2>&1
+            gh release create build-failed --prerelease --title "build-failed" --notes-file "$N"
+          fi
